@@ -18,10 +18,12 @@ class SepsisDataProcessor:
         print(f"Loading data from {file_path}...")
         self.df = pd.read_csv(file_path)
 
-    def initial_prep(self):
+    # def initial_prep(self):
+    def initial_prep(self, return_copy=True):
         """
         Creates patient-level labels and sepsis onset hour from raw SepsisLabel column.
         Adds will_have_sepsis and sepsis_onset_hour columns if not already present.
+        return_copy=False skips the returned snapshot when only self.df is needed.
         """
         n_patients = self.df['Patient_ID'].nunique()
         print(f"Nb patients : {n_patients}")
@@ -30,18 +32,25 @@ class SepsisDataProcessor:
             raise ValueError(f"Dataset invalide : {n_duplicates} lignes en doublon sur (Patient_ID, Hour).")
         if 'will_have_sepsis' not in self.df.columns:
             if 'SepsisLabel' in self.df.columns:
-                sepsis_info = self.df.groupby('Patient_ID')['SepsisLabel'].max().reset_index()
-                sepsis_info.columns = ['Patient_ID', 'will_have_sepsis']
-                self.df = self.df.merge(sepsis_info, on='Patient_ID', how='left')
+                # sepsis_info = self.df.groupby('Patient_ID')['SepsisLabel'].max().reset_index()
+                # sepsis_info.columns = ['Patient_ID', 'will_have_sepsis']
+                # self.df = self.df.merge(sepsis_info, on='Patient_ID', how='left')
+                sepsis_info = self.df.groupby('Patient_ID')['SepsisLabel'].max()
+                self.df['will_have_sepsis'] = self.df['Patient_ID'].map(sepsis_info)
+                self.df.index = pd.RangeIndex(len(self.df))  # Same index as the former merge.
 
 
         if 'sepsis_onset_hour' not in self.df.columns:
             if 'SepsisLabel' in self.df.columns:
-                sepsis_onset = self.df[self.df['SepsisLabel'] == 1].groupby('Patient_ID')['Hour'].min().reset_index()
-                sepsis_onset.columns = ['Patient_ID', 'sepsis_onset_hour']
-                self.df = self.df.merge(sepsis_onset, on='Patient_ID', how='left')
+                # sepsis_onset = self.df[self.df['SepsisLabel'] == 1].groupby('Patient_ID')['Hour'].min().reset_index()
+                # sepsis_onset.columns = ['Patient_ID', 'sepsis_onset_hour']
+                # self.df = self.df.merge(sepsis_onset, on='Patient_ID', how='left')
+                sepsis_onset = self.df.loc[self.df['SepsisLabel'] == 1, ['Patient_ID', 'Hour']].groupby('Patient_ID')['Hour'].min()
+                self.df['sepsis_onset_hour'] = self.df['Patient_ID'].map(sepsis_onset)
+                self.df.index = pd.RangeIndex(len(self.df))
 
-        return self.df.copy()
+        # return self.df.copy()
+        return self.df.copy() if return_copy else None
 
     def window_selection(self,
                          window_start: int = -12,
@@ -60,7 +69,11 @@ class SepsisDataProcessor:
 
         final_patients = []
 
-        sepsis_df = self.df[self.df['will_have_sepsis'] == 1]
+        # Select windows on metadata only, then gather the physiological columns once.
+        window_rows = self.df[['Patient_ID', 'Hour', 'will_have_sepsis', 'sepsis_onset_hour']].copy()
+        window_rows['_row_position'] = np.arange(len(self.df))
+        # sepsis_df = self.df[self.df['will_have_sepsis'] == 1]
+        sepsis_df = window_rows[window_rows['will_have_sepsis'] == 1]
 
         for pid, group in sepsis_df.groupby('Patient_ID'):
             onset = group['sepsis_onset_hour'].iloc[0]
@@ -68,22 +81,26 @@ class SepsisDataProcessor:
             abs_end = onset + window_end
             window_data = group[(group['Hour'] >= abs_start) & (group['Hour'] <= abs_end)]
             if len(window_data) == window_size:
-                final_patients.append(window_data)
+                # final_patients.append(window_data)
+                final_patients.append(window_data['_row_position'].to_numpy(copy=True))
 
         sepsis_count = len(final_patients)
         print(f"Sepsis patients retained (window [{window_start}, {window_end}] inclusive): {sepsis_count}")
 
-        non_sepsis_df = self.df[self.df['will_have_sepsis'] == 0]
+        # non_sepsis_df = self.df[self.df['will_have_sepsis'] == 0]
+        non_sepsis_df = window_rows[window_rows['will_have_sepsis'] == 0]
         valid_non_sepsis = []
 
         for pid, group in non_sepsis_df.groupby('Patient_ID'):
             total_hours = len(group)
             if total_hours >= window_size:
                 if start_for_non_sepsis:
-                    valid_non_sepsis.append(group.head(window_size))
+                    # valid_non_sepsis.append(group.head(window_size))
+                    valid_non_sepsis.append(group['_row_position'].iloc[:window_size].to_numpy(copy=True))
                 else:
                     start_idx = np.random.randint(0, total_hours - window_size + 1)
-                    valid_non_sepsis.append(group.iloc[start_idx: start_idx + window_size])
+                    # valid_non_sepsis.append(group.iloc[start_idx: start_idx + window_size])
+                    valid_non_sepsis.append(group['_row_position'].iloc[start_idx: start_idx + window_size].to_numpy(copy=True))
 
         target_non_sepsis_count = int(sepsis_count * non_sepsis_ratio)
         if len(valid_non_sepsis) > target_non_sepsis_count:
@@ -93,7 +110,9 @@ class SepsisDataProcessor:
         print(f"Non-sepsis patients retained (ratio {non_sepsis_ratio}): {len(valid_non_sepsis)}")
 
         if final_patients or valid_non_sepsis:
-            final_df = pd.concat(final_patients + valid_non_sepsis).reset_index(drop=True)
+            # final_df = pd.concat(final_patients + valid_non_sepsis).reset_index(drop=True)
+            positions = np.concatenate(final_patients + valid_non_sepsis)
+            final_df = self.df.iloc[positions].reset_index(drop=True)
         else:
             final_df = pd.DataFrame(columns=self.df.columns)
 
@@ -107,7 +126,8 @@ class SepsisDataProcessor:
         of patients. Essential columns are always kept regardless of coverage.
         """
         if df_input is None:
-            df_input = self.df.copy()
+            # df_input = self.df.copy()
+            df_input = self.df  # Read-only below; no need to copy the input.
 
         presence_per_patient = df_input.groupby('Patient_ID').apply(lambda x: x.notna().mean()) # previously .any()
         patient_coverage = presence_per_patient.mean()
@@ -141,7 +161,8 @@ class SepsisDataProcessor:
                 'ICULOS', 'Unnamed: 0', 'Unnamed: 0.1', 'SepsisLabel']
 
         if df_input is None:
-            df_input = self.df.copy()
+            # df_input = self.df.copy()
+            df_input = self.df  # drop() creates the result without mutating this input.
 
         existing_drop = [c for c in cols_to_drop if c in df_input.columns]
         df_cleaned = df_input.drop(columns=existing_drop)
@@ -194,7 +215,8 @@ class SepsisDataProcessor:
             exclude_cols = ['Patient_ID', 'Hour', 'will_have_sepsis']
 
         if df_filtered is None:
-            df_filtered = self.df.copy()
+            # df_filtered = self.df.copy()
+            df_filtered = self.df  # sort_values() creates the sorted result.
 
         df_sorted = df_filtered.sort_values(['Patient_ID', 'Hour'])  
         y = df_sorted.groupby('Patient_ID')['will_have_sepsis'].first().values

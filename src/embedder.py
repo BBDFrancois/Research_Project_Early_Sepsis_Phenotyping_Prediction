@@ -144,7 +144,8 @@ class SepsisEncodingPipeline:
         # Step 1: Data preparation
         print("Step 1: Data preparation and train/test split")
         processor = SepsisDataProcessor(self.file_path)
-        processor.initial_prep()
+        # processor.initial_prep()
+        processor.initial_prep(return_copy=False)  # Its returned full copy was discarded.
         processor.window_selection(**self.window_params)
         processor.filter_physio_variables()
 
@@ -160,8 +161,10 @@ class SepsisEncodingPipeline:
         X_test_raw, y_test, X_test_pids = processor.to_tensor(df_test)
         X_val_raw, y_val, X_val_pids = processor.to_tensor(df_val)
         X_train_raw, y_train, X_train_pids = processor.to_tensor(df_train)
+        del df_train, df_val, df_test, processor  # df_cleaned remains available for analysis.
 
-        X_train_raw, X_val_raw, X_test_raw = processor.standardize_tensors(X_train_raw, X_val_raw, X_test_raw)
+        # X_train_raw, X_val_raw, X_test_raw = processor.standardize_tensors(X_train_raw, X_val_raw, X_test_raw)
+        X_train_raw, X_val_raw, X_test_raw = SepsisDataProcessor.standardize_tensors(X_train_raw, X_val_raw, X_test_raw)
 
         n_steps, n_features = X_train_raw.shape[1], X_train_raw.shape[2]
 
@@ -176,9 +179,12 @@ class SepsisEncodingPipeline:
         else:
             print("Pre-trained SAITS provided, running inference.")
 
-        X_train_imp = saits_model.predict({"X": X_train_raw})["imputation"].astype('float32')
-        X_val_imp = saits_model.predict({"X": X_val_raw})["imputation"].astype('float32')
-        X_test_imp = saits_model.predict({"X": X_test_raw})["imputation"].astype('float32')
+        # X_train_imp = saits_model.predict({"X": X_train_raw})["imputation"].astype('float32')
+        # X_val_imp = saits_model.predict({"X": X_val_raw})["imputation"].astype('float32')
+        # X_test_imp = saits_model.predict({"X": X_test_raw})["imputation"].astype('float32')
+        X_train_imp = saits_model.predict({"X": X_train_raw})["imputation"].astype('float32', copy=False)
+        X_val_imp = saits_model.predict({"X": X_val_raw})["imputation"].astype('float32', copy=False)
+        X_test_imp = saits_model.predict({"X": X_test_raw})["imputation"].astype('float32', copy=False)
 
         # Step 3: TS2Vec temporal embedding
         print("Step 3: TS2Vec embedding")
@@ -211,6 +217,7 @@ class SepsisEncodingPipeline:
 
         X_test_ae_in = self.scaler_ae.transform(X_test_flat)
         tensor_test = torch.FloatTensor(X_test_ae_in).to(self.device)
+        del X_train_ae_in, X_val_ae_in, X_test_ae_in  # Tensors retain any shared CPU storage.
 
         if ae_model is None:
             print("Training Autoencoder...")
@@ -299,9 +306,13 @@ class SepsisEncodingPipeline:
             saits_model, ts2vec_model, ae_model), step_representations
 
     @staticmethod
-    def save_processed_data(data_out, folder="../data"):
+    # def save_processed_data(data_out, folder="../data"):
+    def save_processed_data(data_out, folder="../data", df_filtered=None, step_representations=None):
         """
-        Saves both standard and centered encoded datasets into a single compressed .npz file.
+        Save embeddings, labels and IDs. Optionally include both analysis inputs
+        in the same archive, so they cannot be mixed with a different run.
+        df_filtered must have numeric columns and a numeric index, as produced
+        by this pipeline. Existing calls without analysis inputs remain valid.
         """
         if not os.path.exists(folder):
             os.makedirs(folder)
@@ -320,28 +331,64 @@ class SepsisEncodingPipeline:
             'X_test_pids': pid_test,
         }
 
+        if (df_filtered is None) != (step_representations is None):
+            raise ValueError('Provide both df_filtered and step_representations, or neither.')
+        if df_filtered is not None:
+            if not df_filtered.columns.is_unique or not all(isinstance(c, str) for c in df_filtered.columns):
+                raise ValueError('df_filtered must have unique string column names.')
+            data_dict['analysis_columns'] = np.asarray(df_filtered.columns, dtype=str)
+            data_dict['analysis_index'] = df_filtered.index.to_numpy()
+            for i, column in enumerate(df_filtered.columns):
+                values = df_filtered[column].to_numpy()
+                if values.dtype.kind not in 'biuf':
+                    raise ValueError(f'Unsupported nonnumeric analysis column: {column}')
+                data_dict[f'analysis_column_{i}'] = values
+            names = ('raw', 'saits', 'ts2vec', 'autoencoder')
+            for name in names:
+                arrays = step_representations[name]
+                if len(arrays) != 3:
+                    raise ValueError(f'{name}: expected train, val and test arrays.')
+                for split, values, ids in zip(('train', 'val', 'test'), arrays, (pid_train, pid_val, pid_test)):
+                    if values.ndim != 2 or len(values) != len(ids):
+                        raise ValueError(f'{name}/{split}: representation shape does not match IDs.')
+                    data_dict[f'analysis_{name}_{split}'] = values
+            if any(np.asarray(v).dtype.hasobject for v in data_dict.values()):
+                raise ValueError('Analysis archives must contain arrays without Python objects.')
+
         save_path = os.path.join(folder, "sepsis_processed_full.npz")
         np.savez_compressed(save_path, **data_dict)
         print(f"Data saved to: {save_path}")
 
     @staticmethod
-    def load_processed_data(filepath="../data/sepsis_processed_full.npz"):
+    # def load_processed_data(filepath="../data/sepsis_processed_full.npz"):
+    def load_processed_data(filepath="../data/sepsis_processed_full.npz", with_analysis=False):
         """
-        Loads encoded datasets from a previously saved .npz file.
-        Returns two tuples: (data_out, data_centered_out).
+        Return data_out, or (df_filtered, data_out, step_representations) when
+        with_analysis=True. Old archives remain readable in the default mode.
+        Complete loading requires an archive saved with both analysis inputs.
         """
         if not os.path.exists(filepath):
             raise FileNotFoundError(f"File not found: {filepath}")
 
-        loaded = np.load(filepath, allow_pickle=True)
-
-        print("Data loaded.")
-        print(f"Available arrays: {loaded.files}")
-
-        data_out = (
-            loaded['X_train_encoded'], loaded['X_val_encoded'], loaded['X_test_encoded'],
-            loaded['y_train'], loaded['y_val'], loaded['y_test'],
-            loaded['X_train_pids'], loaded['X_val_pids'], loaded['X_test_pids']
-        )
-
-        return data_out
+        # loaded = np.load(filepath, allow_pickle=True)
+        # data_out = (loaded['X_train_encoded'], loaded['X_val_encoded'], loaded['X_test_encoded'],
+        #             loaded['y_train'], loaded['y_val'], loaded['y_test'],
+        #             loaded['X_train_pids'], loaded['X_val_pids'], loaded['X_test_pids'])
+        # return data_out
+        with np.load(filepath, allow_pickle=False) as loaded:
+            data_out = tuple(loaded[k] for k in (
+                'X_train_encoded', 'X_val_encoded', 'X_test_encoded',
+                'y_train', 'y_val', 'y_test', 'X_train_pids', 'X_val_pids', 'X_test_pids'))
+            if not with_analysis:
+                return data_out
+            if 'analysis_columns' not in loaded:
+                raise ValueError('Old archive: analysis inputs are absent. Save again with '
+                                 'df_filtered and step_representations from the same run.')
+            df_filtered = pd.DataFrame(
+                {str(c): loaded[f'analysis_column_{i}'] for i, c in enumerate(loaded['analysis_columns'])},
+                index=loaded['analysis_index'], copy=False)
+            step_representations = {
+                name: tuple(loaded[f'analysis_{name}_{s}'] for s in ('train', 'val', 'test'))
+                for name in ('raw', 'saits', 'ts2vec', 'autoencoder')}
+        print('Loaded embeddings, observed windows and all four representations.')
+        return df_filtered, data_out, step_representations

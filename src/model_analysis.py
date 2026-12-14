@@ -23,6 +23,47 @@ from matplotlib.ticker import PercentFormatter
 import seaborn as sns
 
 
+def plot_mean_physiology(df_filtered, patient_ids, assignments, physio_variables=None):
+    """Plot observed means by group and hour since each patient's window start.
+
+    patient_ids and assignments must have the same order (e.g. pid_test and
+    test_results[1]). NaNs are ignored, never imputed. Returns the mean table.
+    """
+    groups = pd.DataFrame({'Patient_ID': _numpy(patient_ids), 'group': _numpy(assignments)})
+    if groups.Patient_ID.isna().any() or groups.Patient_ID.duplicated().any():
+        raise ValueError('Patient IDs must be unique and nonmissing.')
+    df = df_filtered.merge(groups, on='Patient_ID', how='inner', validate='many_to_one')
+    if df.Patient_ID.nunique() != len(groups) or df.duplicated(['Patient_ID', 'Hour']).any():
+        raise ValueError('Missing patients or duplicate (Patient_ID, Hour) rows.')
+    df['window_hour'] = df.Hour - df.groupby('Patient_ID').Hour.transform('min')
+    if physio_variables is None:
+        physiological = '''HR O2Sat Temp SBP MAP DBP Resp EtCO2 BaseExcess HCO3
+        FiO2 pH PaCO2 SaO2 AST BUN Alkalinephos Calcium Chloride Creatinine
+        Bilirubin_direct Glucose Lactate Magnesium Phosphate Potassium
+        Bilirubin_total TroponinI Hct Hgb PTT WBC Fibrinogen Platelets'''.split()
+        physio_variables = [v for v in physiological if v in df.columns]
+    if not physio_variables:
+        raise ValueError('No physiological variables to plot.')
+    means = df.groupby(['group', 'window_hour'])[physio_variables].mean()
+    colors = dict(zip(sorted(groups.group.unique()), sns.color_palette('tab10', groups.group.nunique())))
+    for start in range(0, len(physio_variables), 6):
+        variables = physio_variables[start:start + 6]
+        fig, axes = plt.subplots((len(variables) + 2) // 3, 3,
+                                 figsize=(15, 4 * ((len(variables) + 2) // 3)), squeeze=False)
+        for ax, variable in zip(axes.flat, variables):
+            for group, values in means.groupby(level='group'):
+                ax.plot(values.index.get_level_values('window_hour'), values[variable],
+                        marker='o', color=colors[group], label=f'G{group}')
+            ax.set(title=variable, xlabel='Hours since window start', ylabel='Mean (original units)')
+            ax.legend()
+            ax.grid(alpha=.2)
+        for ax in list(axes.flat)[len(variables):]:
+            ax.set_visible(False)
+        fig.tight_layout()
+    plt.show()
+    return means
+
+
 def _numpy(value):
     return value.detach().cpu().numpy() if torch.is_tensor(value) else np.asarray(value)
 
