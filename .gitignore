@@ -209,3 +209,5 @@ __marimo__/
 
 # Data files
 *.csv
+# Local experiments and patient-level outputs
+/experiments/

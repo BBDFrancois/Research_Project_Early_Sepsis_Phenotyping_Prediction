@@ -1,175 +1,229 @@
-import pandas as pd
+from pathlib import Path
 import numpy as np
+import pandas as pd
 import matplotlib.pyplot as plt
 import seaborn as sns
-from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import StandardScaler
 from scipy.stats import mannwhitneyu
+from sklearn.model_selection import train_test_split
+
+if __package__:
+    from .dataset_config import FILES, METADATA, SIGNALS, STATIC_COLUMNS
+else:
+    from dataset_config import FILES, METADATA, SIGNALS, STATIC_COLUMNS
+
+ROOT = Path(__file__).resolve().parents[1]
+KEYS = ["Patient_ID", "Hour", "will_have_sepsis"]
 
 
 class SepsisDataProcessor:
-    """
-    Handles preprocessing and analysis of the MIMIC-III sepsis dataset.
-    Covers label creation, temporal window extraction, variable filtering,
-    train/test splitting, tensor conversion, and standardization.
-    """
+    """One contiguous window per subject. Only metadata names are normalized."""
 
-    def __init__(self, file_path):
-        print(f"Loading data from {file_path}...")
-        self.df = pd.read_csv(file_path)
+    def __init__(self, file_path=None, dataset="mimic3", variables=None,
+                 essential_cols=None, exclude_variables=None, dtype="float32",
+                 random_state=42, verbose=True):
+        if dataset not in FILES or dtype not in ("float32", "float64"):
+            raise ValueError("Check dataset and dtype")
+        self.dataset, self.verbose = dataset, verbose
+        self.rng = np.random.default_rng(random_state)
+        self.path = file_path if file_path is not None else ROOT / "data" / FILES[dataset]
+        self.manual = variables is not None
+        self.essential = list(essential_cols or [])
+        excluded = set(exclude_variables or [])
+        if excluded.intersection(self.essential):
+            raise ValueError("An essential column cannot be excluded")
+        selected = list(variables) if self.manual else SIGNALS[dataset]
+        requested = list(dict.fromkeys(selected + self.essential))
+        invalid = set(requested).difference(SIGNALS[dataset])
+        if invalid:
+            raise ValueError(f"Unknown or disallowed signals for {dataset}: {sorted(invalid)}")
+        header = pd.read_csv(self.path, nrows=0).columns
+        if hasattr(self.path, "seek"):
+            self.path.seek(0)
+        self.features = [c for c in requested if c not in excluded and c in header]
+        missing = set(requested if self.manual else self.essential) - set(header)
+        if missing or not self.features:
+            raise ValueError(f"No usable signals or missing columns: {missing}")
+        mapping = METADATA[dataset] | {c: v for c, v in STATIC_COLUMNS[dataset].items() if c in header}
+        columns = list(mapping) + self.features
+        self.df = pd.read_csv(self.path, usecols=columns, dtype=dict.fromkeys(self.features, dtype))
+        self.df = self.df.rename(columns=mapping)
 
-    # def initial_prep(self):
-    def initial_prep(self, return_copy=True):
-        """
-        Creates patient-level labels and sepsis onset hour from raw SepsisLabel column.
-        Adds will_have_sepsis and sepsis_onset_hour columns if not already present.
-        return_copy=False skips the returned snapshot when only self.df is needed.
-        """
-        n_patients = self.df['Patient_ID'].nunique()
-        print(f"Nb patients : {n_patients}")
-        n_duplicates = self.df.duplicated(subset=['Patient_ID', 'Hour']).sum()
-        if n_duplicates > 0:
-            raise ValueError(f"Dataset invalide : {n_duplicates} lignes en doublon sur (Patient_ID, Hour).")
-        if 'will_have_sepsis' not in self.df.columns:
-            if 'SepsisLabel' in self.df.columns:
-                # sepsis_info = self.df.groupby('Patient_ID')['SepsisLabel'].max().reset_index()
-                # sepsis_info.columns = ['Patient_ID', 'will_have_sepsis']
-                # self.df = self.df.merge(sepsis_info, on='Patient_ID', how='left')
-                sepsis_info = self.df.groupby('Patient_ID')['SepsisLabel'].max()
-                self.df['will_have_sepsis'] = self.df['Patient_ID'].map(sepsis_info)
-                self.df.index = pd.RangeIndex(len(self.df))  # Same index as the former merge.
+    def initial_prep(self, return_copy=True, onset_reference="label", allow_negative_hours=False):
+        d = self.df
+        static = [c for c in ("Stay_ID", "Age", "Gender") if c in d]
+        self.metadata = d.groupby("Patient_ID")[static].first()
+        if onset_reference not in ("label", "dataset"):
+            raise ValueError("Expected label or dataset")
+        if d[["Patient_ID", "Hour"]].isna().any().any() or (d.Hour % 1 != 0).any():
+            raise ValueError("Invalid patient or hour")
+        if "Stay_ID" in d:
+            pairs = d[["Patient_ID", "Stay_ID"]].drop_duplicates()
+            if pairs.Stay_ID.isna().any() or pairs.Patient_ID.duplicated().any():
+                raise ValueError("Expected one stay per subject")
+        if d.duplicated(["Patient_ID", "Hour"]).any() or not d.SepsisLabel.dropna().isin([0, 1]).all():
+            raise ValueError("Duplicate patient-hour or invalid label")
+        valid = d.SepsisLabel.notna() & d.Hour.ge(0)
+        labels = d.loc[valid].groupby("Patient_ID").SepsisLabel.max()
+        positive = valid & d.SepsisLabel.eq(1)
+        onset = d.loc[positive].groupby("Patient_ID").Hour.min()
+        if onset_reference == "dataset":
+            if self.dataset == "physionet2019":
+                onset = onset + 6
+            elif self.dataset == "mimic4":
+                onset = d.loc[positive].groupby("Patient_ID").onset_hr.first()
+            else:
+                first = d.loc[positive, ["Patient_ID", "Hour", "charttime_floor", "t_sepsis"]]
+                first = first.groupby("Patient_ID").first()
+                delta = pd.to_datetime(first.t_sepsis) - pd.to_datetime(first.charttime_floor)
+                onset = first.Hour + np.ceil(delta / pd.Timedelta(hours=1))
+            if onset.isna().any():
+                raise ValueError("Missing source onset")
+        keep = valid | (allow_negative_hours & d.Hour.lt(0) & d.Patient_ID.isin(labels.index))
+        d = d.loc[keep, ["Patient_ID", "Hour", "SepsisLabel", *self.features]]
+        d = d.sort_values(["Patient_ID", "Hour"], ignore_index=True)
+        targets = pd.DataFrame({
+            "will_have_sepsis": d.Patient_ID.map(labels),
+            "sepsis_onset_hour": d.Patient_ID.map(onset),
+        })
+        self.df = pd.concat([d, targets], axis=1)
+        if return_copy:
+            return self.df.copy()
 
+    def window_selection(self, window_start=-17, window_end=-6, control_strategy="random",
+                         matching_tolerance=0, non_sepsis_ratio=1., min_window_coverage=0.):
+        """Inclusive offsets. Matched controls must remain observable until the reference."""
+        width = window_end - window_start + 1
+        if width < 1 or matching_tolerance < 0 or not 0 <= min_window_coverage <= 1:
+            raise ValueError("Invalid window settings")
+        if control_strategy not in ("random", "start", "matched"):
+            raise ValueError("Unknown control strategy")
+        if non_sepsis_ratio is not None and non_sepsis_ratio <= 0:
+            raise ValueError("Expected a positive ratio or None")
+        d = self.df
+        hours = d.Hour.to_numpy()
+        if not len(hours):
+            raise ValueError("No valid label hours")
+        bounds = np.r_[0, np.flatnonzero(d.Patient_ID.to_numpy()[1:] != d.Patient_ID.to_numpy()[:-1])+1, len(d)]
+        onsets = d.sepsis_onset_hour.to_numpy()
+        prefix = None
+        if min_window_coverage:
+            counts = sum(d[c].notna().to_numpy(dtype=np.int32) for c in self.features)
+            prefix = np.r_[0, counts.cumsum()]
 
-        if 'sepsis_onset_hour' not in self.df.columns:
-            if 'SepsisLabel' in self.df.columns:
-                # sepsis_onset = self.df[self.df['SepsisLabel'] == 1].groupby('Patient_ID')['Hour'].min().reset_index()
-                # sepsis_onset.columns = ['Patient_ID', 'sepsis_onset_hour']
-                # self.df = self.df.merge(sepsis_onset, on='Patient_ID', how='left')
-                sepsis_onset = self.df.loc[self.df['SepsisLabel'] == 1, ['Patient_ID', 'Hour']].groupby('Patient_ID')['Hour'].min()
-                self.df['sepsis_onset_hour'] = self.df['Patient_ID'].map(sepsis_onset)
-                self.df.index = pd.RangeIndex(len(self.df))
+        def eligible(pos):
+            if hours[pos+width-1] - hours[pos] != width-1:
+                return False
+            return prefix is None or prefix[pos+width]-prefix[pos] >= min_window_coverage*width*len(self.features)
 
-        # return self.df.copy()
-        return self.df.copy() if return_copy else None
+        cases, controls = [], []
+        for lo, hi in zip(bounds[:-1], bounds[1:]):
+            if hi-lo < width:
+                continue
+            if np.isfinite(onsets[lo]):
+                start = int(onsets[lo])+window_start
+                pos = lo + np.searchsorted(hours[lo:hi], start)
+                if pos+width <= hi and hours[pos] == start and eligible(pos):
+                    cases.append((pos, int(onsets[lo])))
+            elif control_strategy == "matched":
+                controls.append((lo, hi))
+            else:
+                candidates = [lo] if control_strategy == "start" else self.rng.permutation(np.arange(lo, hi-width+1))
+                for pos in candidates:
+                    if eligible(pos):
+                        controls.append(pos)
+                        break
+        if not cases or not controls:
+            raise ValueError("No eligible cases or controls. Check the window and coverage.")
+        target = len(controls) if non_sepsis_ratio is None else min(len(controls), int(len(cases)*non_sepsis_ratio))
+        if control_strategy == "matched":
+            cases, chosen = self._match(cases, controls, target, hours, width, window_start,
+                                        matching_tolerance, eligible)
+        else:
+            chosen = self.rng.choice(controls, target, replace=False).tolist()
+        if not chosen:
+            raise ValueError("No eligible controls for this matching configuration")
+        starts = np.array([p for p, _ in cases]+chosen)
+        self.windows = pd.DataFrame({
+            "Patient_ID": d.Patient_ID.to_numpy()[starts],
+            "start_hour": hours[starts], "end_hour": hours[starts+width-1],
+            "reference_hour": hours[starts]-window_start,
+        })
+        self.df = d.iloc[(starts[:, None]+np.arange(width)).ravel()].reset_index(drop=True)
+        if self.verbose:
+            print(f"Window [{window_start}, {window_end}] ({width} h) | {control_strategy} controls")
+            print(f"Selected {len(starts):,} patients | {len(cases):,} cases, {len(chosen):,} controls")
+        return self.df
 
-    def window_selection(self,
-                         window_start: int = -12,
-                         window_end: int = 0,
-                         start_for_non_sepsis: bool = False,
-                         non_sepsis_ratio: float = 1.0):
-        """
-        Selects a fixed-length temporal window around sepsis onset for each patient.
-        Window bounds are inclusive: [window_start, window_end] relative to onset.
-        Non-sepsis patients are sampled from the beginning of their stay by default.
-        """
-        window_size = (window_end - window_start) + 1
-
-        if window_size <= 0:
-            raise ValueError("window_end must be greater than or equal to window_start.")
-
-        final_patients = []
-
-        # Select windows on metadata only, then gather the physiological columns once.
-        window_rows = self.df[['Patient_ID', 'Hour', 'will_have_sepsis', 'sepsis_onset_hour']].copy()
-        window_rows['_row_position'] = np.arange(len(self.df))
-        # sepsis_df = self.df[self.df['will_have_sepsis'] == 1]
-        sepsis_df = window_rows[window_rows['will_have_sepsis'] == 1]
-
-        for pid, group in sepsis_df.groupby('Patient_ID'):
-            onset = group['sepsis_onset_hour'].iloc[0]
-            abs_start = onset + window_start
-            abs_end = onset + window_end
-            window_data = group[(group['Hour'] >= abs_start) & (group['Hour'] <= abs_end)]
-            if len(window_data) == window_size:
-                # final_patients.append(window_data)
-                final_patients.append(window_data['_row_position'].to_numpy(copy=True))
-
-        sepsis_count = len(final_patients)
-        print(f"Sepsis patients retained (window [{window_start}, {window_end}] inclusive): {sepsis_count}")
-
-        # non_sepsis_df = self.df[self.df['will_have_sepsis'] == 0]
-        non_sepsis_df = window_rows[window_rows['will_have_sepsis'] == 0]
-        valid_non_sepsis = []
-
-        for pid, group in non_sepsis_df.groupby('Patient_ID'):
-            total_hours = len(group)
-            if total_hours >= window_size:
-                if start_for_non_sepsis:
-                    # valid_non_sepsis.append(group.head(window_size))
-                    valid_non_sepsis.append(group['_row_position'].iloc[:window_size].to_numpy(copy=True))
+    def _match(self, cases, controls, target, hours, width, offset, tolerance, eligible):
+        # Longest stays first. A control enters the pool once and is used at most once.
+        pending = sorted(controls, key=lambda x: hours[x[1]-1])
+        if not target:
+            raise ValueError("Ratio too small to select a control")
+        # For ratios below one, sample reference times but retain all eligible cases.
+        remaining = []
+        if target < len(cases):
+            indices = self.rng.permutation(len(cases))
+            remaining = [cases[i] for i in indices[target:]]
+            cases = [cases[i] for i in indices[:target]]
+        references = sorted(cases, key=lambda c: -c[1])
+        pool, chosen, matched = [], [], []
+        shifts = [0] + [s for i in range(1, tolerance+1) for s in (-i, i)]
+        for k, case in enumerate(references):
+            ref = case[1]
+            while pending and hours[pending[-1][1]-1] >= ref-tolerance:
+                pool.append(pending.pop())
+            quota = (k+1)*target//len(cases) - k*target//len(cases)
+            found = False
+            rejected = []
+            while pool and quota:
+                j = self.rng.integers(len(pool))
+                pool[j], pool[-1] = pool[-1], pool[j]
+                lo, hi = pool.pop()
+                for shift in shifts:
+                    t = ref+shift
+                    start = t+offset
+                    pos = lo+np.searchsorted(hours[lo:hi], start)
+                    if (0 <= t <= hours[hi-1] and pos+width <= hi and hours[pos] == start
+                            and eligible(pos)):
+                        chosen.append(pos)
+                        quota -= 1
+                        found = True
+                        break
                 else:
-                    start_idx = np.random.randint(0, total_hours - window_size + 1)
-                    # valid_non_sepsis.append(group.iloc[start_idx: start_idx + window_size])
-                    valid_non_sepsis.append(group['_row_position'].iloc[start_idx: start_idx + window_size].to_numpy(copy=True))
+                    rejected.append((lo, hi))
+            pool.extend(rejected)
+            if found:
+                matched.append(case)
+        return matched + remaining, chosen
 
-        target_non_sepsis_count = int(sepsis_count * non_sepsis_ratio)
-        if len(valid_non_sepsis) > target_non_sepsis_count:
-            indices = np.random.choice(len(valid_non_sepsis), target_non_sepsis_count, replace=False)
-            valid_non_sepsis = [valid_non_sepsis[i] for i in indices]
+    def prepare(self, validation_split=.2, test_split=.2, random_state=42,
+                presence_mode="patient", min_presence_pct=.3, min_measurements_per_patient=1):
+        """Split by subject before estimating coverage. Keep observed values for analysis."""
+        if presence_mode not in ("patient", "hourly", "none") or not 0 <= min_presence_pct <= 1 or min_measurements_per_patient < 1:
+            raise ValueError("Invalid presence filter")
+        parts = self.split_train_val_test(val_size=validation_split, test_size=test_split, random_state=random_state)
+        train = parts[0]
+        counts = train.groupby("Patient_ID")[self.features].count()
+        coverage = (counts >= min_measurements_per_patient).mean() if presence_mode == "patient" else counts.sum()/len(train)
+        self.coverage = coverage.to_dict()
+        forced = self.features if self.manual else self.essential
+        empty = counts.columns[counts.sum() == 0]
+        if set(forced).intersection(empty):
+            raise ValueError(f"Requested signal absent from train: {set(forced).intersection(empty)}")
+        self.features = [c for c in self.features if c not in empty and
+                         (c in forced or presence_mode == "none" or coverage[c] >= min_presence_pct)]
+        if not self.features:
+            raise ValueError("No features retained")
+        self.df = self.df[KEYS+self.features].copy()
+        return [self.to_tensor(part) for part in parts]
 
-        print(f"Non-sepsis patients retained (ratio {non_sepsis_ratio}): {len(valid_non_sepsis)}")
-
-        if final_patients or valid_non_sepsis:
-            # final_df = pd.concat(final_patients + valid_non_sepsis).reset_index(drop=True)
-            positions = np.concatenate(final_patients + valid_non_sepsis)
-            final_df = self.df.iloc[positions].reset_index(drop=True)
-        else:
-            final_df = pd.DataFrame(columns=self.df.columns)
-
-        self.df = final_df.copy()
-
-        return final_df
-
-    def filter_variables(self, df_input=None, min_patient_presence_pct: float = 0.50, essential_cols=None):
-        """
-        Removes columns that have no measured value for more than (1 - min_patient_presence_pct)
-        of patients. Essential columns are always kept regardless of coverage.
-        """
-        if df_input is None:
-            # df_input = self.df.copy()
-            df_input = self.df  # Read-only below; no need to copy the input.
-
-        presence_per_patient = df_input.groupby('Patient_ID').apply(lambda x: x.notna().mean()) # previously .any()
-        patient_coverage = presence_per_patient.mean()
-        cols_to_keep = patient_coverage[patient_coverage >= min_patient_presence_pct].index.tolist()
-
-        if essential_cols is None:
-            #essential_cols = ['Patient_ID', 'Hour', 'will_have_sepsis', 'Lactate', 'Creatinine', 'MAP', 'SBP', 'Bilirubin_total', 'Platelets','Temp', 'WBC']
-            essential_cols = ['Patient_ID', 'Hour', 'will_have_sepsis']
-
-        final_cols = list(set(cols_to_keep + essential_cols))
-
-        print(f"Variables retained ({min_patient_presence_pct * 100}% presence threshold): "
-              f"{len(final_cols)} out of {df_input.shape[1]}")
-        self.df = df_input[final_cols].copy()
-        return df_input[final_cols]
-
-    def filter_physio_variables(self, df_input=None, is_hour=False):
-        """
-        Drops administrative, demographic, and technical columns.
-        Retains only physiological signals, lab values, and will_have_sepsis.
-        """
-        if not is_hour:
-            # cols_to_drop = [
-                #'Age', 'Gender', 'Unit1', 'Unit2', 'HospAdmTime',
-                #'sepsis_onset_hour', 'ICULOS', 'Unnamed: 0', 'Unnamed: 0.1', 'SepsisLabel']
-            cols_to_drop = [
-                            'sepsis_onset_hour', 'SepsisLabel']
-        else:
-            cols_to_drop = [
-                'Age', 'Gender', 'Unit1', 'Unit2', 'HospAdmTime',
-                'ICULOS', 'Unnamed: 0', 'Unnamed: 0.1', 'SepsisLabel']
-
-        if df_input is None:
-            # df_input = self.df.copy()
-            df_input = self.df  # drop() creates the result without mutating this input.
-
-        existing_drop = [c for c in cols_to_drop if c in df_input.columns]
-        df_cleaned = df_input.drop(columns=existing_drop)
-
-        print(f"Non-physiological variables removed: {len(existing_drop)} columns dropped.")
-        self.df = df_cleaned.copy()
-        return df_cleaned
+    def to_tensor(self, df_filtered=None):
+        d = (self.df if df_filtered is None else df_filtered).sort_values(KEYS[:2])
+        patients = d.groupby("Patient_ID")
+        if patients.size().nunique() != 1:
+            raise ValueError("Unequal window lengths")
+        y = patients.will_have_sepsis.first()
+        return d[self.features].to_numpy().reshape(len(y), -1, len(self.features)), y.to_numpy(), y.index.to_numpy()
 
     def split_train_val_test(self, df_input=None, val_size=0.2, test_size=0.2, random_state=42):
         """
@@ -200,69 +254,12 @@ class SepsisDataProcessor:
         df_val = df_input[df_input['Patient_ID'].isin(val_ids)]
         df_test = df_input[df_input['Patient_ID'].isin(test_ids)]
 
-        print(f"Train set: {df_train['Patient_ID'].nunique()} patients")
-        print(f"Validation set: {df_val['Patient_ID'].nunique()} patients")
-        print(f"Test set:  {df_test['Patient_ID'].nunique()} patients")
+        if self.verbose:
+            for name, ids in zip(("TRAIN", "VALIDATION", "TEST"), (train_ids, val_ids, test_ids)):
+                cases = int(patient_labels.loc[ids].sum())
+                print(f"{name:<11} {len(ids):>6,} patients | {cases:,} cases, {len(ids)-cases:,} controls")
 
         return df_train, df_val, df_test
-
-    def to_tensor(self, df_filtered=None, exclude_cols=None):
-        """
-        Converts the filtered DataFrame into 3D tensors suitable for model input.
-        Output X has shape (N_patients, T_timesteps, C_features), y has shape (N_patients,).
-        """
-        if exclude_cols is None:
-            exclude_cols = ['Patient_ID', 'Hour', 'will_have_sepsis']
-
-        if df_filtered is None:
-            # df_filtered = self.df.copy()
-            df_filtered = self.df  # sort_values() creates the sorted result.
-
-        df_sorted = df_filtered.sort_values(['Patient_ID', 'Hour'])  
-        y = df_sorted.groupby('Patient_ID')['will_have_sepsis'].first().values
-        pids = df_sorted['Patient_ID'].unique() 
-        features_df = df_sorted.drop(columns=exclude_cols)
-
-        n_patients = df_sorted['Patient_ID'].nunique()
-        n_hours = df_sorted.groupby('Patient_ID').size().iloc[0]
-        n_features = features_df.shape[1]
-
-        x = features_df.values.reshape(n_patients, n_hours, n_features)
-
-        print(f"Tensor X shape: {x.shape} (patients, hours, features)")
-        print(f"Vector y shape: {y.shape}")
-
-        return x, y, pids
-
-    @staticmethod
-    def standardize_tensors(x_train, x_val, x_test):
-        """
-        Standardizes 3D tensors (N, T, C) by fitting a StandardScaler on the training set
-        and applying the same transformation to the test set to prevent data leakage.
-        """
-        n_tr, t_tr, c_tr = x_train.shape
-        n_va, t_va, c_va = x_val.shape
-        n_te, t_te, c_te = x_test.shape
-
-        scaler = StandardScaler()
-
-        x_train_flat = x_train.reshape(-1, c_tr)
-        x_val_flat = x_val.reshape(-1, c_va)
-        x_test_flat = x_test.reshape(-1, c_te)
-
-        print(f"Standardizing {c_tr} features...")
-
-        x_train_scaled_flat = scaler.fit_transform(x_train_flat)
-        x_val_scaled_flat = scaler.transform(x_val_flat)
-        x_test_scaled_flat = scaler.transform(x_test_flat)
-
-        x_train_scaled = x_train_scaled_flat.reshape(n_tr, t_tr, c_tr)
-        x_val_scaled = x_val_scaled_flat.reshape(n_va, t_va, c_va)
-        x_test_scaled = x_test_scaled_flat.reshape(n_te, t_te, c_te)
-
-        print("Standardization complete.")
-
-        return x_train_scaled, x_val_scaled, x_test_scaled
 
     @staticmethod
     def plot_sepsis_onset_distribution(df_input):

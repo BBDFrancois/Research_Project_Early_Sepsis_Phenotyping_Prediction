@@ -1,312 +1,289 @@
-import pandas as pd
+"""Representation learning on fixed patient windows."""
+import copy
+import json
+import os
+import random
+import platform
+import subprocess
+from importlib.metadata import version
+from pathlib import Path
+
 import numpy as np
+import pandas as pd
 import matplotlib.pyplot as plt
 import torch
-import torch.nn as nn
-import torch.optim as optim
+from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
-from sklearn.preprocessing import StandardScaler
-from sklearn.model_selection import train_test_split
-import os
+from sklearn.preprocessing import StandardScaler, RobustScaler, MinMaxScaler
 
-from pypots.imputation import SAITS
-from pypots.representation import TS2Vec
-from processor import SepsisDataProcessor
+if __package__:
+    from .processor import ROOT, SepsisDataProcessor
+else:
+    from processor import ROOT, SepsisDataProcessor
 
 
 class SimpleAutoEncoder(nn.Module):
-    """
-    Autoencoder for dimensionality reduction of flattened temporal embeddings.
-    Encoder compresses input to a latent representation, decoder reconstructs it.
-    """
+    def __init__(self, input_dim, latent_dim=32, hidden_dim=128, dropout=0.,
+                 batch_norm=True, activation="relu"):
+        super().__init__()
+        act = {"relu": nn.ReLU, "gelu": nn.GELU, "tanh": nn.Tanh}[activation]
 
-    def __init__(self, input_dim, latent_dim=32):
-        super(SimpleAutoEncoder, self).__init__()
-        self.encoder = nn.Sequential(
-            nn.Linear(input_dim, 128),
-            nn.BatchNorm1d(128),
-            nn.ReLU(),
-            nn.Linear(128, latent_dim),
-            nn.ReLU()
-        )
-        self.decoder = nn.Sequential(
-            nn.Linear(latent_dim, 128),
-            nn.BatchNorm1d(128),
-            nn.ReLU(),
-            nn.Linear(128, input_dim)
-        )
+        def block(n, out):
+            layers = [nn.Linear(n, hidden_dim)]
+            if batch_norm:
+                layers.append(nn.BatchNorm1d(hidden_dim))
+            layers.append(act())
+            if dropout:
+                layers.append(nn.Dropout(dropout))
+            return layers + [nn.Linear(hidden_dim, out)]
+
+        self.encoder = nn.Sequential(*block(input_dim, latent_dim), act())
+        self.decoder = nn.Sequential(*block(latent_dim, input_dim))
 
     def forward(self, x):
-        encoded = self.encoder(x)
-        decoded = self.decoder(encoded)
-        return encoded, decoded
+        z = self.encoder(x)
+        return z, self.decoder(z)
 
 
 class SepsisEncodingPipeline:
-    """
-    End-to-end encoding pipeline for the sepsis dataset.
-    Sequentially applies SAITS imputation, TS2Vec temporal embedding,
-    and an autoencoder to produce fixed-size patient-level representations.
-    Pre-trained models can be injected to skip individual training steps.
-    """
+    def __init__(
+        self, dataset="mimic3", *, file_path=None, dtype="float32",
+        window_start=-17, window_end=-6, onset_reference="label",
+        allow_negative_hours=False, min_window_coverage=0.,
+        control_strategy="random", matching_tolerance=0, non_sepsis_ratio=1.,
+        variables=None, essential_cols=None, exclude_variables=None,
+        presence_mode="patient", min_presence_pct=.3, min_measurements_per_patient=1,
+        validation_split=.2, test_split=.2, scaler_type="standard",
+        imputation_method="saits",
+        saits_n_layers=2, saits_d_model=128, saits_n_heads=4, saits_d_k=32,
+        saits_d_v=32, saits_d_ffn=128, saits_dropout=.1,
+        saits_epochs=10, saits_batch_size=32, saits_kwargs=None,
+        use_ts2vec=True, ts2vec_output_dims=32, ts2vec_d_hidden=32,
+        ts2vec_n_layers=2, ts2vec_mask_mode="binomial", ts2vec_epochs=20,
+        ts2vec_batch_size=32, ts2vec_kwargs=None,
+        use_autoencoder=True, ae_hidden_dim=128, ae_latent_dim=32,
+        ae_dropout=0., ae_batch_norm=True, ae_activation="relu", ae_epochs=40,
+        ae_batch_size=64, ae_lr=1e-3, ae_optimizer="adam", ae_loss="mse",
+        ae_weight_decay=0., ae_shuffle=True, ae_drop_last=True, ae_patience=None,
+        experiment_name=None, output_dir=None, device=None, random_state=42,
+        plot_training=True, verbose=True,
+    ):
+        self.config = locals().copy()
+        self.config.pop("self")
+        if scaler_type not in ("standard", "minmax", "robust", "none"):
+            raise ValueError("Invalid scaler_type")
+        if not (validation_split > 0 and test_split > 0 and validation_split + test_split < 1):
+            raise ValueError("Both splits must be positive and sum to less than one")
+        self.device = device if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.output = Path(output_dir or ROOT / "experiments")
+        if imputation_method not in ("mean", "median", "forward_fill", "saits", "none"):
+            raise ValueError("Invalid imputation_method")
+        self.saits_params = self._params("saits") | (saits_kwargs or {})
+        self.ts2vec_params = self._params("ts2vec") | (ts2vec_kwargs or {})
+        self.ts2vec_params["n_output_dims"] = self.ts2vec_params.pop("output_dims")
 
-    def __init__(self,
-                 file_path='data/Dataset.csv',
-                 window_start=-17,
-                 window_end=-6,
-                 min_presence_pct=0.5,
-                 essential_cols=None,
-                 validation_split=0.2,
-                 test_split=0.2,
-                 saits_epochs=10,
-                 saits_batch_size=32,
-                 ts2vec_output_dims=32,
-                 ts2vec_epochs=20,
-                 ts2vec_batch_size=32,
-                 ae_latent_dim=32,
-                 ae_epochs=40,
-                 ae_batch_size=64,
-                 ae_lr=1e-3,
-                 device=None,
-                 random_state=42):
+    def _params(self, prefix):
+        return {k[len(prefix)+1:]: v for k, v in self.config.items()
+                if k.startswith(prefix+"_") and not k.endswith("_kwargs")}
 
-        self.file_path = file_path
-        self.essential_cols = essential_cols
-        self.validation_split = validation_split
-        self.test_split = test_split
-        self.random_state = random_state
+    def _pick(self, keys):
+        return {k: self.config[k] for k in keys.split()}
 
-        self.window_params = {
-            'window_start': window_start, 'window_end': window_end,
-            'start_for_non_sepsis': False, 'non_sepsis_ratio': 1.0
-        }
-        self.min_presence_pct = min_presence_pct
+    def _prepare(self):
+        processor = SepsisDataProcessor(**self._pick(
+            "dataset file_path variables essential_cols exclude_variables dtype random_state verbose"))
+        processor.initial_prep(False, **self._pick("onset_reference allow_negative_hours"))
+        if self.config["verbose"]:
+            print(f"{len(processor.metadata):,} source patients | onset = {self.config['onset_reference']}")
+        processor.window_selection(**self._pick(
+            "window_start window_end control_strategy matching_tolerance non_sepsis_ratio min_window_coverage"))
+        parts = processor.prepare(**self._pick(
+            "validation_split test_split random_state presence_mode min_presence_pct min_measurements_per_patient"))
+        self.features, self.coverage = processor.features, processor.coverage
+        self.source = processor.path
+        self.metadata = processor.metadata
+        self.windows = processor.windows
+        return processor.df, tuple(zip(*parts))
 
-        self.saits_params = {
-            'n_layers': 2, 'd_model': 128, 'n_heads': 4, 'd_k': 32, 'd_v': 32,
-            'd_ffn': 128, 'dropout': 0.1, 'epochs': saits_epochs, 'batch_size': saits_batch_size
-        }
-        self.ts2vec_params = {
-            'n_output_dims': ts2vec_output_dims, 'd_hidden': 32, 'n_layers': 2,
-            'mask_mode': 'binomial', 'epochs': ts2vec_epochs, 'batch_size': ts2vec_batch_size
-        }
-        self.ae_params = {
-            'latent_dim': ae_latent_dim, 'epochs': ae_epochs,
-            'batch_size': ae_batch_size, 'lr': ae_lr
-        }
+    def _scale(self, arrays, prefix, kind):
+        if kind == "none":
+            return arrays
+        scaler = {"standard": StandardScaler, "robust": RobustScaler, "minmax": MinMaxScaler}[kind]()
+        scaler.fit(arrays[0].reshape(-1, arrays[0].shape[-1]))
+        for key in ("mean_", "scale_", "center_", "min_"):
+            if hasattr(scaler, key):
+                self.preprocessing[prefix+"_"+key] = getattr(scaler, key)
+        return tuple(scaler.transform(x.reshape(-1, x.shape[-1])).reshape(x.shape) for x in arrays)
 
-        if device is None:
-            import torch_directml
-            if torch_directml.is_available():
-                self.device = torch_directml.device()
+    def _pypots(self, name, arrays, model):
+        if model is None:
+            if name == "saits":
+                from pypots.imputation import SAITS as Model
+                params = self.saits_params
             else:
-                self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        else:
-            self.device = device
+                from pypots.representation import TS2Vec as Model
+                params = self.ts2vec_params
+            steps, features = arrays[0].shape[1:]
+            model = Model(n_steps=steps, n_features=features, device=self.device, **params)
+            model.fit(train_set={"X": arrays[0]})
+        key = "imputation" if name == "saits" else "representation"
+        return tuple(model.predict({"X": x})[key].astype("float32", copy=False) for x in arrays), model
 
-        self.scaler_ae = StandardScaler()
+    def _impute(self, arrays, model):
+        method = self.config["imputation_method"]
+        if method == "saits":
+            return self._pypots(method, arrays, model)
+        if method == "none":
+            return arrays, None
+        statistic = np.nanmean if method == "mean" else np.nanmedian
+        fill = statistic(arrays[0], axis=(0, 1))
+        self.preprocessing["fill"] = fill
+
+        def apply(x):
+            if method == "forward_fill":
+                x = x.copy()
+                for t in range(1, x.shape[1]):
+                    x[:, t] = np.where(np.isnan(x[:, t]), x[:, t-1], x[:, t])
+            return np.where(np.isnan(x), fill, x)
+        return tuple(map(apply, arrays)), None
+
+    def _autoencode(self, arrays, model):
+        if any(not np.isfinite(x).all() for x in arrays):
+            raise ValueError("Autoencoder requires finite inputs. Enable imputation.")
+        scaled = self._scale(arrays, "ae", "standard")
+        tensors = [torch.as_tensor(x, dtype=torch.float32, device=self.device) for x in scaled]
+        p = self._params("ae")
+        if model is None:
+            model = SimpleAutoEncoder(tensors[0].shape[1], **{
+                k: p[k] for k in ("latent_dim", "hidden_dim", "dropout", "batch_norm", "activation")
+            }).to(self.device)
+            optimizer = {"adam": torch.optim.Adam, "adamw": torch.optim.AdamW, "sgd": torch.optim.SGD}[
+                p["optimizer"]](model.parameters(), lr=p["lr"], weight_decay=p["weight_decay"])
+            loss_fn = {"mse": nn.MSELoss, "mae": nn.L1Loss}[p["loss"]]()
+            batch = min(p["batch_size"], len(tensors[0]))
+            if p["batch_norm"] and (batch == 1 or (not p["drop_last"] and len(tensors[0]) % batch == 1)):
+                raise ValueError("BatchNorm needs batches of at least two samples")
+            loader = DataLoader(TensorDataset(tensors[0]), batch_size=batch,
+                                shuffle=p["shuffle"], drop_last=p["drop_last"])
+            losses, best, state = [], float("inf"), None
+            for epoch in range(p["epochs"]):
+                model.train()
+                total = 0.
+                for (x,) in loader:
+                    optimizer.zero_grad()
+                    loss = loss_fn(model(x)[1], x)
+                    loss.backward()
+                    optimizer.step()
+                    total += loss.item()
+                model.eval()
+                with torch.no_grad():
+                    val = loss_fn(model(tensors[1])[1], tensors[1]).item()
+                losses.append((total/len(loader), val))
+                if p["patience"]:
+                    if val < best:
+                        best, last, state = val, epoch, copy.deepcopy(model.state_dict())
+                    elif epoch-last >= p["patience"]:
+                        break
+            if state is not None:
+                model.load_state_dict(state)
+            if self.config["plot_training"]:
+                plt.figure()
+                plt.plot(losses)
+                plt.legend(["train", "validation"])
+                plt.title("Autoencoder loss")
+                plt.show()
+        model.to(self.device).eval()
+        with torch.no_grad():
+            return tuple(model.encoder(x).cpu().numpy() for x in tensors), model
+
+    def run(self, saits_model=None, ts2vec_model=None, ae_model=None):
+        """Provided models must belong to this same split and preprocessing configuration."""
+        c = self.config
+        seed = c["random_state"]
+        self.result = None
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        self.preprocessing = {}
+        if c["verbose"]:
+            print(f"DATA | {c['dataset']} | {self.device}", flush=True)
+        df, (arrays, labels, ids) = self._prepare()
+        if c["verbose"]:
+            print(f"Features retained {len(self.features)}/{len(self.coverage)} | scaling = {c['scaler_type']}")
+            print(f"IMPUTATION | {c['imputation_method']}", flush=True)
+        arrays = self._scale(arrays, "input", c["scaler_type"])
+
+        def flat(xs):
+            return tuple(x.reshape(len(x), -1) for x in xs)
+
+        steps = {"raw": flat(arrays)}
+        arrays, saits_model = self._impute(arrays, saits_model)
+        if c["imputation_method"] != "none":
+            steps[c["imputation_method"]] = flat(arrays)
+        if c["use_ts2vec"]:
+            if any(np.isnan(x).any(axis=2).all(axis=1).any() for x in arrays):
+                raise ValueError("TS2Vec would mask entire windows. Enable imputation.")
+            if c["verbose"]:
+                print("TS2VEC", flush=True)
+            arrays, ts2vec_model = self._pypots("ts2vec", arrays, ts2vec_model)
+            steps["ts2vec"] = flat(arrays)
+        final = flat(arrays)
+        if c["use_autoencoder"]:
+            if c["verbose"]:
+                print("AUTOENCODER", flush=True)
+            final, ae_model = self._autoencode(final, ae_model)
+            steps["autoencoder"] = final
+        if c["verbose"]:
+            print(f"OUTPUT | {final[0].shape[1]} dimensions per patient")
+        self.result = df, (*final, *labels, *ids), (saits_model, ts2vec_model, ae_model), steps
+        return self.result
 
     @staticmethod
     def save_model(model, path):
-        """Saves a PyTorch model to the specified path, creating directories as needed."""
-        try:
-            directory = os.path.dirname(path)
-            if directory and not os.path.exists(directory):
-                os.makedirs(directory)
-            torch.save(model, path)
-            print(f"Model saved: {path}")
-        except Exception as e:
-            print(f"Error saving {path}: {e}")
-
-    def _plot_training_curve(self, train_history, val_history, title="Training Curve"):
-        """Plots train and validation loss curves over epochs."""
-        try:
-            plt.figure(figsize=(10, 5))
-            plt.plot(train_history, label='Train Loss', color='blue')
-            if val_history:
-                plt.plot(val_history, label='Validation Loss', color='orange', linestyle='--')
-            plt.title(title)
-            plt.xlabel('Epochs')
-            plt.ylabel('Loss')
-            plt.legend()
-            plt.grid(True, alpha=0.3)
-            plt.show()
-        except Exception as e:
-            print(f"Could not display plot ({e})")
-
-    def run(self, saits_model=None, ts2vec_model=None, ae_model=None):
-        """
-        Executes the full encoding pipeline.
-        If a model is provided for any step, training is skipped and inference is run directly.
-        Returns encoded train/test arrays, labels, patient IDs, and the three trained models.
-        """
-
-        # Step 1: Data preparation
-        print("Step 1: Data preparation and train/test split")
-        processor = SepsisDataProcessor(self.file_path)
-        # processor.initial_prep()
-        processor.initial_prep(return_copy=False)  # Its returned full copy was discarded.
-        processor.window_selection(**self.window_params)
-        processor.filter_physio_variables()
-
-        df_cleaned = processor.filter_variables(
-            min_patient_presence_pct=self.min_presence_pct,
-            essential_cols=self.essential_cols
-        )
-        print(df_cleaned.info())
-
-        df_train, df_val, df_test = processor.split_train_val_test(
-            val_size=self.validation_split, test_size=self.test_split, random_state=self.random_state)
-
-        X_test_raw, y_test, X_test_pids = processor.to_tensor(df_test)
-        X_val_raw, y_val, X_val_pids = processor.to_tensor(df_val)
-        X_train_raw, y_train, X_train_pids = processor.to_tensor(df_train)
-        del df_train, df_val, df_test, processor  # df_cleaned remains available for analysis.
-
-        # X_train_raw, X_val_raw, X_test_raw = processor.standardize_tensors(X_train_raw, X_val_raw, X_test_raw)
-        X_train_raw, X_val_raw, X_test_raw = SepsisDataProcessor.standardize_tensors(X_train_raw, X_val_raw, X_test_raw)
-
-        n_steps, n_features = X_train_raw.shape[1], X_train_raw.shape[2]
-
-        # Step 2: SAITS imputation
-        print("Step 2: SAITS imputation")
-        if saits_model is None:
-            print("Training SAITS...")
-            saits = SAITS(n_steps=n_steps, n_features=n_features, device=self.device,
-                          saving_path="models/saits_tmp", **self.saits_params)
-            saits.fit(train_set={"X": X_train_raw}) # changer why not
-            saits_model = saits
+        if hasattr(model, "save"):
+            model.save(str(path), overwrite=True)
         else:
-            print("Pre-trained SAITS provided, running inference.")
+            torch.save(model.state_dict(), path)
 
-        # X_train_imp = saits_model.predict({"X": X_train_raw})["imputation"].astype('float32')
-        # X_val_imp = saits_model.predict({"X": X_val_raw})["imputation"].astype('float32')
-        # X_test_imp = saits_model.predict({"X": X_test_raw})["imputation"].astype('float32')
-        X_train_imp = saits_model.predict({"X": X_train_raw})["imputation"].astype('float32', copy=False)
-        X_val_imp = saits_model.predict({"X": X_val_raw})["imputation"].astype('float32', copy=False)
-        X_test_imp = saits_model.predict({"X": X_test_raw})["imputation"].astype('float32', copy=False)
+    def save_experiment(self, moe=None, moe_config=None):
+        """Create a fresh local experiment. Never overwrite another run."""
+        folder = self.output / (self.config["experiment_name"] or pd.Timestamp.now().strftime("%Y%m%d_%H%M%S_%f"))
+        df, data, models, steps = self.result
+        config = dict(self.config)
+        for key in ("file_path", "output_dir", "device"):
+            if config[key] is not None:
+                config[key] = str(config[key])
+        revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True)
+        import hashlib
+        with open(self.source, "rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        info = dict(sha256=digest, pipeline=config, phenotype_moe=moe_config, device=str(self.device),
+                    python=platform.python_version(), git=revision.stdout.strip(),
+                    created=pd.Timestamp.now().isoformat(), source=str(self.source),
+                    packages={k: version(k) for k in ("torch", "pypots", "numpy", "pandas", "scikit-learn")})
+        content = json.dumps(info, indent=2)
+        folder.mkdir(parents=True, exist_ok=False)
+        (folder/"models").mkdir()
+        (folder/"config.json").write_text(content, encoding="utf8")
+        (folder/"features.json").write_text(json.dumps(dict(features=self.features, coverage=self.coverage), indent=2))
+        np.savez(folder/"preprocessing.npz", **self.preprocessing,
+                 **{k: self.windows[k].to_numpy() for k in self.windows})
+        self.save_processed_data(data, folder, df, steps)
+        for model, name in zip((*models, moe), ("saits.pypots", "ts2vec.pypots", "autoencoder.pth", "phenotype_moe.pth")):
+            if model is not None:
+                self.save_model(model, folder/"models"/name)
+        return folder
 
-        # Step 3: TS2Vec temporal embedding
-        print("Step 3: TS2Vec embedding")
-        if ts2vec_model is None:
-            print("Training TS2Vec...")
-            ts2vec = TS2Vec(n_steps=n_steps, n_features=n_features, device=self.device,
-                            saving_path="models/ts2vec_tmp", **self.ts2vec_params)
-            ts2vec.fit(train_set={"X": X_train_imp}) # changer why not
-            ts2vec_model = ts2vec
-        else:
-            print("Pre-trained TS2Vec provided, running inference.")
-
-        emb_train = ts2vec_model.predict({"X": X_train_imp})["representation"]
-        N_train, T, F_emb = emb_train.shape
-        X_train_flat = emb_train.reshape(N_train, T * F_emb)
-
-        emb_val = ts2vec_model.predict({"X": X_val_imp})["representation"]
-        X_val_flat = emb_val.reshape(emb_val.shape[0], T * F_emb)
-
-        emb_test = ts2vec_model.predict({"X": X_test_imp})["representation"]
-        X_test_flat = emb_test.reshape(emb_test.shape[0], T * F_emb)
-
-        # Step 4: Autoencoder
-        print("Step 4: Autoencoder")
-        X_train_ae_in = self.scaler_ae.fit_transform(X_train_flat)
-        tensor_train = torch.FloatTensor(X_train_ae_in).to(self.device)
-
-        X_val_ae_in = self.scaler_ae.transform(X_val_flat)
-        tensor_val = torch.FloatTensor(X_val_ae_in).to(self.device)
-
-        X_test_ae_in = self.scaler_ae.transform(X_test_flat)
-        tensor_test = torch.FloatTensor(X_test_ae_in).to(self.device)
-        del X_train_ae_in, X_val_ae_in, X_test_ae_in  # Tensors retain any shared CPU storage.
-
-        if ae_model is None:
-            print("Training Autoencoder...")
-
-            ae = SimpleAutoEncoder(X_train_flat.shape[1], self.ae_params['latent_dim']).to(self.device)
-            optimizer = optim.Adam(ae.parameters(), lr=self.ae_params['lr'])
-            criterion = nn.MSELoss()
-
-            train_loader = DataLoader(TensorDataset(tensor_train), batch_size=self.ae_params['batch_size'],
-                                      shuffle=True, drop_last=True)
-            val_loader = DataLoader(TensorDataset(tensor_val), batch_size=self.ae_params['batch_size'], shuffle=False)
-
-            history_train, history_val = [], []
-
-            for epoch in range(self.ae_params['epochs']):
-                ae.train()
-                t_loss = 0
-                for batch in train_loader:
-                    optimizer.zero_grad()
-                    _, decoded = ae(batch[0])
-                    loss = criterion(decoded, batch[0])
-                    loss.backward()
-                    optimizer.step()
-                    t_loss += loss.item()
-                history_train.append(t_loss / len(train_loader))
-
-                ae.eval()
-                v_loss = 0
-                with torch.no_grad():
-                    for batch in val_loader:
-                        _, decoded = ae(batch[0])
-                        v_loss += criterion(decoded, batch[0]).item()
-                history_val.append(v_loss / len(val_loader))
-
-                if (epoch + 1) % 5 == 0:
-                    print(f"Epoch {epoch + 1:02d} | Train: {history_train[-1]:.4f} | Val: {history_val[-1]:.4f}")
-
-            self._plot_training_curve(history_train, history_val, title="Autoencoder Training")
-            ae_model = ae
-        else:
-            print("Pre-trained Autoencoder provided, running inference.")
-            ae_model = ae_model.to(self.device)
-
-        # Step 5: Final inference
-        ae_model.eval()
-        with torch.no_grad():
-            encoded_train, _ = ae_model(tensor_train)
-            X_train_encoded = encoded_train.cpu().numpy()
-
-            encoded_val, _ = ae_model(tensor_val)
-            X_val_encoded = encoded_val.cpu().numpy()
-
-            encoded_test, _ = ae_model(tensor_test)
-            X_test_encoded = encoded_test.cpu().numpy()
-
-
-        print(f"Pipeline complete. Train shape: {X_train_encoded.shape}, Val shape: {X_val_encoded.shape}, Test shape: {X_test_encoded.shape}")
-
-        step_representations = {
-        "raw": (
-            X_train_raw.reshape(len(X_train_raw), -1),
-            X_val_raw.reshape(len(X_val_raw), -1),
-            X_test_raw.reshape(len(X_test_raw), -1)
-        ),
-
-        "saits": (
-            X_train_imp.reshape(len(X_train_imp), -1),
-            X_val_imp.reshape(len(X_val_imp), -1),
-            X_test_imp.reshape(len(X_test_imp), -1)
-        ),
-
-        "ts2vec": (
-            X_train_flat,
-            X_val_flat,
-            X_test_flat
-        ),
-
-        "autoencoder": (
-            X_train_encoded,
-            X_val_encoded,
-            X_test_encoded
-        )
-}
-
-        return df_cleaned, (X_train_encoded, X_val_encoded, X_test_encoded, y_train, y_val, y_test, X_train_pids, X_val_pids, X_test_pids), (
-            saits_model, ts2vec_model, ae_model), step_representations
+    @classmethod
+    def from_config(cls, experiment, **overrides):
+        path = Path(experiment)
+        if not path.exists():
+            path = ROOT/"experiments"/path
+        if path.is_dir():
+            path = path/"config.json"
+        return cls(**(json.loads(path.read_text(encoding="utf8"))["pipeline"] | overrides))
 
     @staticmethod
-    # def save_processed_data(data_out, folder="../data"):
     def save_processed_data(data_out, folder="../data", df_filtered=None, step_representations=None):
         """
         Save embeddings, labels and IDs. Optionally include both analysis inputs
@@ -343,7 +320,8 @@ class SepsisEncodingPipeline:
                 if values.dtype.kind not in 'biuf':
                     raise ValueError(f'Unsupported nonnumeric analysis column: {column}')
                 data_dict[f'analysis_column_{i}'] = values
-            names = ('raw', 'saits', 'ts2vec', 'autoencoder')
+            names = list(step_representations)
+            data_dict['step_names'] = np.asarray(names, dtype=str)
             for name in names:
                 arrays = step_representations[name]
                 if len(arrays) != 3:
@@ -360,21 +338,17 @@ class SepsisEncodingPipeline:
         print(f"Data saved to: {save_path}")
 
     @staticmethod
-    # def load_processed_data(filepath="../data/sepsis_processed_full.npz"):
-    def load_processed_data(filepath="../data/sepsis_processed_full.npz", with_analysis=False):
+    def load_processed_data(filepath="../data/sepsis_processed_full.npz", with_analysis=False, *, experiment_name=None):
         """
         Return data_out, or (df_filtered, data_out, step_representations) when
         with_analysis=True. Old archives remain readable in the default mode.
         Complete loading requires an archive saved with both analysis inputs.
         """
+        if experiment_name is not None:
+            filepath = ROOT/"experiments"/experiment_name/"sepsis_processed_full.npz"
         if not os.path.exists(filepath):
             raise FileNotFoundError(f"File not found: {filepath}")
 
-        # loaded = np.load(filepath, allow_pickle=True)
-        # data_out = (loaded['X_train_encoded'], loaded['X_val_encoded'], loaded['X_test_encoded'],
-        #             loaded['y_train'], loaded['y_val'], loaded['y_test'],
-        #             loaded['X_train_pids'], loaded['X_val_pids'], loaded['X_test_pids'])
-        # return data_out
         with np.load(filepath, allow_pickle=False) as loaded:
             data_out = tuple(loaded[k] for k in (
                 'X_train_encoded', 'X_val_encoded', 'X_test_encoded',
@@ -389,6 +363,6 @@ class SepsisEncodingPipeline:
                 index=loaded['analysis_index'], copy=False)
             step_representations = {
                 name: tuple(loaded[f'analysis_{name}_{s}'] for s in ('train', 'val', 'test'))
-                for name in ('raw', 'saits', 'ts2vec', 'autoencoder')}
-        print('Loaded embeddings, observed windows and all four representations.')
+                for name in loaded.get('step_names', ('raw', 'saits', 'ts2vec', 'autoencoder'))}
+        print('Loaded embeddings, observed windows and representations.')
         return df_filtered, data_out, step_representations

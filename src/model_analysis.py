@@ -37,11 +37,10 @@ def plot_mean_physiology(df_filtered, patient_ids, assignments, physio_variables
         raise ValueError('Missing patients or duplicate (Patient_ID, Hour) rows.')
     df['window_hour'] = df.Hour - df.groupby('Patient_ID').Hour.transform('min')
     if physio_variables is None:
-        physiological = '''HR O2Sat Temp SBP MAP DBP Resp EtCO2 BaseExcess HCO3
-        FiO2 pH PaCO2 SaO2 AST BUN Alkalinephos Calcium Chloride Creatinine
-        Bilirubin_direct Glucose Lactate Magnesium Phosphate Potassium
-        Bilirubin_total TroponinI Hct Hgb PTT WBC Fibrinogen Platelets'''.split()
-        physio_variables = [v for v in physiological if v in df.columns]
+        physio_variables = [c for c in df_filtered.select_dtypes(include=np.number)
+                            if c not in {"Patient_ID", "Hour", "will_have_sepsis", "Stay_ID",
+                                         "Age", "Gender", "SepsisLabel", "sepsis_onset_hour"}
+                            and not c.startswith("Unnamed:")]
     if not physio_variables:
         raise ValueError('No physiological variables to plot.')
     means = df.groupby(['group', 'window_hour'])[physio_variables].mean()
@@ -301,3 +300,49 @@ def analyze_cluster_physiology(model, z, y, patient_ids, df_filtered,
                 group_stats=stats, global_stats=global_stats, coverage=coverage,
                 summary_table=table, relative_differences=differences,
                 inference=inference, figures=figures)
+
+
+def benchmark_classifiers(step_representations, y_train, y_val, y_test, quick=True, random_state=42):
+    """Fit on train only. Report individual scores, mean scores and soft voting per representation."""
+    from sklearn.ensemble import ExtraTreesClassifier, RandomForestClassifier
+    from sklearn.impute import SimpleImputer
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.metrics import average_precision_score, roc_auc_score
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+
+    tree_params = dict(n_estimators=30 if quick else 100, random_state=random_state, n_jobs=2)
+    models = {
+        "Logistic Regression": make_pipeline(
+            SimpleImputer(strategy="median"), StandardScaler(), LogisticRegression(max_iter=500)),
+        "Random Forest": make_pipeline(
+            SimpleImputer(strategy="median"), RandomForestClassifier(**tree_params)),
+        "Extra Trees": make_pipeline(
+            SimpleImputer(strategy="median"), ExtraTreesClassifier(**tree_params)),
+    }
+    try:
+        from xgboost import XGBClassifier
+    except ImportError:
+        print("XGBoost unavailable. Averaging the three scikit-learn models.")
+    else:
+        models["XGBoost"] = XGBClassifier(n_estimators=20 if quick else 300,
+                                           random_state=random_state, n_jobs=2)
+
+    def scores(val, test):
+        return [roc_auc_score(y_val, val), average_precision_score(y_val, val),
+                roc_auc_score(y_test, test), average_precision_score(y_test, test)]
+
+    rows = []
+    for step, (train, val, test) in step_representations.items():
+        predictions, metrics = [], []
+        for name, clf in models.items():
+            clf.fit(train, y_train)
+            pair = (clf.predict_proba(val)[:, 1], clf.predict_proba(test)[:, 1])
+            predictions.append(pair)
+            metrics.append(scores(*pair))
+            rows.append([step, name, *metrics[-1]])
+        rows.append([step, "Mean scores", *np.mean(metrics, axis=0)])
+        avg_val, avg_test = (np.mean(split, axis=0) for split in zip(*predictions))
+        rows.append([step, "Soft voting", *scores(avg_val, avg_test)])
+    columns = ["Step", "Model", "AUROC VAL", "AP VAL", "AUROC TEST", "AP TEST"]
+    return pd.DataFrame(rows, columns=columns).set_index(["Step", "Model"])
