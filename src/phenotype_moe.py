@@ -17,7 +17,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from sklearn.cluster import KMeans
+from sklearn.cluster import KMeans, kmeans_plusplus
 import matplotlib.pyplot as plt
 import seaborn as sns
 from sklearn.manifold import TSNE
@@ -68,28 +68,34 @@ class PrototypeGating(nn.Module):
         return g, h_norm
 
     @torch.no_grad()
-    def init_prototypes_from_z(self, z_train, random_state=42):
-        """
-        Optional initialization: cosine KMeans on raw z (not on h, so it can
-        be used before any training). Prototypes remain free vectors
-        afterwards, learned by gradient. NOT called by default in
-        train_phenotype_moe (V1 = no special init); enable only if training
-        without warmup shows a cluster collapse.
-        """
-        z_np = F.normalize(z_train, dim=-1).cpu().numpy()
-        km = KMeans(n_clusters=self.n_clusters, n_init=10, random_state=random_state)
-        km.fit(z_np)
-        centers = torch.tensor(km.cluster_centers_, dtype=torch.float32)
-        # Centers live in input_dim, not hidden_dim: only safe to copy
-        # directly if hidden_dim == input_dim. Otherwise, initializing after
-        # a few epochs on h remains preferable (see warmup discussion).
-        if centers.shape[1] == self.prototypes.shape[1]:
-            self.prototypes.data.copy_(centers)
+    def init_prototypes_from_z(self, z_train, random_state=42, method="kmeans"):
+        """Initialize once on a fresh gate, before optimization. Only use training rows."""
+        if method == "random":
+            return  # Keep the original Gaussian initialization.
+        k, dim = self.prototypes.shape
+        rng = np.random.default_rng(random_state)
+        if method == "orthogonal":
+            if k > dim:
+                raise ValueError("Orthogonal prototypes require K <= gating_hidden")
+            centers = np.linalg.qr(rng.normal(size=(dim, k)))[0].T
         else:
-            raise ValueError(
-                "init_prototypes_from_z assumes hidden_dim == input_dim; "
-                "otherwise, initialize after a few epochs on h (see warmup discussion)."
-            )
+            if len(z_train) < k:
+                raise ValueError("Fewer training patients than prototypes")
+            # Project into the actual routing space. sklearn runs on CPU.
+            h = F.normalize(self.proj(z_train.to(self.prototypes)), dim=-1).cpu().numpy()
+            if method == "random_samples":
+                centers = h[rng.choice(len(h), k, replace=False)]
+            elif method == "kmeans++":
+                centers, _ = kmeans_plusplus(h, n_clusters=k, random_state=random_state)
+            elif method == "kmeans":
+                centers = KMeans(n_clusters=k, n_init=10, random_state=random_state).fit(h).cluster_centers_
+            else:
+                raise ValueError(f"Unknown prototype initialization: {method}")
+        # Match the typical norm of the original Gaussian weights for comparable updates.
+        centers = torch.tensor(centers, dtype=self.prototypes.dtype)
+        if (centers.norm(dim=1) == 0).any():
+            raise ValueError("Zero prototype. Check training embeddings.")
+        self.prototypes.copy_(F.normalize(centers, dim=1) * (0.1 * dim**0.5))
 
 
 # --------------------------------------------------------------------------- #
@@ -286,7 +292,7 @@ def train_phenotype_moe(model, z_train, y_train, z_val, y_val,
     return model, history
 
 @torch.no_grad()
-def evaluate_phenotype_moe_plus(model, z, y, history=None, threshold=0.5, device='cpu'):
+def evaluate_phenotype_moe_plus(model, z, y, history=None, threshold=0.5, device='cpu', figure_path=None):
     model.eval()
     z_tensor = torch.FloatTensor(z).to(device) if not torch.is_tensor(z) else z.to(device)
     y_np = y.cpu().numpy() if torch.is_tensor(y) else np.asarray(y)
@@ -383,6 +389,8 @@ def evaluate_phenotype_moe_plus(model, z, y, history=None, threshold=0.5, device
         ax6.axis('off')
 
     plt.tight_layout()
+    if figure_path is not None:
+        fig.savefig(figure_path, dpi=160, bbox_inches="tight")
     plt.show()
 
     return p_np, assignments

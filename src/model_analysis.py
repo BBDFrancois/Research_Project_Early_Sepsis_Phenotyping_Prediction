@@ -23,7 +23,7 @@ from matplotlib.ticker import PercentFormatter
 import seaborn as sns
 
 
-def plot_mean_physiology(df_filtered, patient_ids, assignments, physio_variables=None):
+def plot_mean_physiology(df_filtered, patient_ids, assignments, physio_variables=None, figure_dir=None):
     """Plot observed means by group and hour since each patient's window start.
 
     patient_ids and assignments must have the same order (e.g. pid_test and
@@ -59,6 +59,8 @@ def plot_mean_physiology(df_filtered, patient_ids, assignments, physio_variables
         for ax in list(axes.flat)[len(variables):]:
             ax.set_visible(False)
         fig.tight_layout()
+        if figure_dir is not None:
+            fig.savefig(figure_dir / f"trajectories_{start//6+1}.png", dpi=160, bbox_inches="tight")
     plt.show()
     return means
 
@@ -302,7 +304,7 @@ def analyze_cluster_physiology(model, z, y, patient_ids, df_filtered,
                 inference=inference, figures=figures)
 
 
-def benchmark_classifiers(step_representations, y_train, y_val, y_test, quick=True, random_state=42):
+def benchmark_classifiers(step_representations, y_train, y_val, y_test, quick=True, random_state=42, include_test=True):
     """Fit on train only. Report individual scores, mean scores and soft voting per representation."""
     from sklearn.ensemble import ExtraTreesClassifier, RandomForestClassifier
     from sklearn.impute import SimpleImputer
@@ -328,21 +330,27 @@ def benchmark_classifiers(step_representations, y_train, y_val, y_test, quick=Tr
         models["XGBoost"] = XGBClassifier(n_estimators=20 if quick else 300,
                                            random_state=random_state, n_jobs=2)
 
-    def scores(val, test):
-        return [roc_auc_score(y_val, val), average_precision_score(y_val, val),
-                roc_auc_score(y_test, test), average_precision_score(y_test, test)]
+    def scores(val, test=None):
+        result = [roc_auc_score(y_val, val), average_precision_score(y_val, val)]
+        if include_test:
+            result.extend([roc_auc_score(y_test, test), average_precision_score(y_test, test)])
+        return result
 
     rows = []
     for step, (train, val, test) in step_representations.items():
         predictions, metrics = [], []
         for name, clf in models.items():
             clf.fit(train, y_train)
-            pair = (clf.predict_proba(val)[:, 1], clf.predict_proba(test)[:, 1])
+            pair = [clf.predict_proba(val)[:, 1]]
+            if include_test:
+                pair.append(clf.predict_proba(test)[:, 1])
             predictions.append(pair)
             metrics.append(scores(*pair))
             rows.append([step, name, *metrics[-1]])
         rows.append([step, "Mean scores", *np.mean(metrics, axis=0)])
-        avg_val, avg_test = (np.mean(split, axis=0) for split in zip(*predictions))
-        rows.append([step, "Soft voting", *scores(avg_val, avg_test)])
-    columns = ["Step", "Model", "AUROC VAL", "AP VAL", "AUROC TEST", "AP TEST"]
+        averages = [np.mean(split, axis=0) for split in zip(*predictions)]
+        rows.append([step, "Soft voting", *scores(*averages)])
+    columns = ["Step", "Model", "AUROC VAL", "AP VAL"]
+    if include_test:
+        columns += ["AUROC TEST", "AP TEST"]
     return pd.DataFrame(rows, columns=columns).set_index(["Step", "Model"])

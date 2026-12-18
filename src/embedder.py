@@ -187,7 +187,7 @@ class SepsisEncodingPipeline:
             if state is not None:
                 model.load_state_dict(state)
             if self.config["plot_training"]:
-                plt.figure()
+                self.ae_figure = plt.figure()
                 plt.plot(losses)
                 plt.legend(["train", "validation"])
                 plt.title("Autoencoder loss")
@@ -200,6 +200,7 @@ class SepsisEncodingPipeline:
         """Provided models must belong to this same split and preprocessing configuration."""
         c = self.config
         seed = c["random_state"]
+        self.ae_figure = None
         self.result = None
         random.seed(seed)
         np.random.seed(seed)
@@ -245,7 +246,8 @@ class SepsisEncodingPipeline:
         else:
             torch.save(model.state_dict(), path)
 
-    def save_experiment(self, moe=None, moe_config=None):
+    def save_experiment(self, moe=None, moe_config=None, *, save_models=True,
+                        save_embeddings=True, save_figures=False):
         """Create a fresh local experiment. Never overwrite another run."""
         folder = self.output / (self.config["experiment_name"] or pd.Timestamp.now().strftime("%Y%m%d_%H%M%S_%f"))
         df, data, models, steps = self.result
@@ -261,14 +263,21 @@ class SepsisEncodingPipeline:
                     python=platform.python_version(), git=revision.stdout.strip(),
                     created=pd.Timestamp.now().isoformat(), source=str(self.source),
                     packages={k: version(k) for k in ("torch", "pypots", "numpy", "pandas", "scikit-learn")})
+        info["save"] = dict(models=save_models, embeddings=save_embeddings, figures=save_figures)
         content = json.dumps(info, indent=2)
         folder.mkdir(parents=True, exist_ok=False)
-        (folder/"models").mkdir()
         (folder/"config.json").write_text(content, encoding="utf8")
         (folder/"features.json").write_text(json.dumps(dict(features=self.features, coverage=self.coverage), indent=2))
         np.savez(folder/"preprocessing.npz", **self.preprocessing,
                  **{k: self.windows[k].to_numpy() for k in self.windows})
-        self.save_processed_data(data, folder, df, steps)
+        if save_figures and self.ae_figure is not None:
+            (folder/"figures").mkdir()
+            self.ae_figure.savefig(folder/"figures"/"autoencoder_loss.png", dpi=160, bbox_inches="tight")
+        if save_embeddings:
+            self.save_processed_data(data, folder, df, steps)
+        if not save_models:
+            return folder
+        (folder/"models").mkdir()
         for model, name in zip((*models, moe), ("saits.pypots", "ts2vec.pypots", "autoencoder.pth", "phenotype_moe.pth")):
             if model is not None:
                 self.save_model(model, folder/"models"/name)

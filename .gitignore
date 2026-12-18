@@ -211,3 +211,10 @@ __marimo__/
 *.csv
 # Local experiments and patient-level outputs
 /experiments/
+
+# Local model checkpoints, arrays and training logs
+*.npz
+*.pth
+*.pypots
+/src/models/
+events.out.tfevents.*
