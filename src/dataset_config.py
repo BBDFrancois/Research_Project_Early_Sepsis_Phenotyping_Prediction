@@ -14,7 +14,8 @@ STATIC_COLUMNS = {
     "mimic4": {"age": "Age", "gender": "Gender"},
 }
 
-# Only measurements. Exclude treatments, outcomes, derived scores and unverified urine volumes.
+# Only measurements. Exclude treatments, outcomes, and derived scores.
+# Exploratory: MIMIC-III hourly urineoutput includes default zeros and possible overcounts.
 SIGNALS = {
     "physionet2019": """
         HR O2Sat Temp SBP MAP DBP Resp EtCO2 BaseExcess HCO3 FiO2 pH PaCO2 SaO2 AST BUN Alkalinephos
@@ -30,7 +31,7 @@ SIGNALS = {
         hemoglobin inr lactate magnesium phosphate platelet potassium ptt sodium wbc alt alp ast
         amylase ck_cpk ck_mb ggt ldh lipase fibrinogen pt d_dimer thrombin troponin_i troponin_t
         ntprobnp crp mch mchc mcv rbc rdw neutrophils_pct lymphocytes_pct monocytes_pct
-        eosinophils_pct basophils_pct bands neutrophils_abs lymphocytes_abs monocytes_abs icp
+        eosinophils_pct basophils_pct bands neutrophils_abs lymphocytes_abs monocytes_abs urineoutput icp
     """.split(),
     "mimic4": """
         heart_rate sbp dbp mbp sbp_ni dbp_ni mbp_ni resp_rate temperature spo2 glucose_vital icp
@@ -43,6 +44,6 @@ SIGNALS = {
         bilirubin_direct bilirubin_indirect ck_cpk ck_mb ggt ldh d_dimer fibrinogen thrombin inr pt
         ptt wbc_diff neutrophils_pct neutrophils_abs lymphocytes_pct lymphocytes_abs monocytes_pct
         monocytes_abs eosinophils_pct eosinophils_abs basophils_pct basophils_abs bands
-        immature_granulocytes atypical_lymphocytes metamyelocytes nrbc troponin_t ntprobnp crp
+        immature_granulocytes atypical_lymphocytes metamyelocytes nrbc troponin_t ntprobnp crp urine_output
     """.split(),
 }
